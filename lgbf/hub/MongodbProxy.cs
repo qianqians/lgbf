@@ -17,11 +17,6 @@ public class MongodbProxy
         _client = new MongoClient(mongoUrl);
     }
 
-    private MongoClient GetMongoClient()
-    {
-        return _client;
-    }
-
     private IMongoCollection<MongoDB.Bson.BsonDocument> GetCollection(string db, string collection)
     {
         return _client.GetDatabase(db).GetCollection<MongoDB.Bson.BsonDocument>(collection);

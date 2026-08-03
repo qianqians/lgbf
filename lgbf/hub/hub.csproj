@@ -10,8 +10,8 @@
       <Compile Remove="**/._*.cs" />
       <FrameworkReference Include="Microsoft.AspNetCore.App" />
       <PackageReference Include="Google.Protobuf" Version="3.34.0" />
-      <PackageReference Include="MongoDB.Bson" Version="3.7.0" />
-      <PackageReference Include="MongoDB.Driver" Version="3.7.0" />
+      <PackageReference Include="MongoDB.Bson" Version="3.10.0" />
+      <PackageReference Include="MongoDB.Driver" Version="3.10.0" />
       <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
       <PackageReference Include="StackExchange.Redis" Version="2.11.8" />
     </ItemGroup>
