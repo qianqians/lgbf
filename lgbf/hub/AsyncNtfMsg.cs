@@ -24,10 +24,18 @@ public class AsyncNtfMsg : IHostingData
         {
             AsyncNtfMsgList = new()
         };
-        
-        foreach(var item in data.GetValue("Messages").AsBsonArray)
+
+        // GetValue returns BsonNull for a missing field; AsBsonArray on it would throw.
+        var messages = data.GetValue("Messages");
+        if (messages != null && messages.IsBsonArray)
         {
-            msgList.AsyncNtfMsgList.Add(item.AsString);
+            foreach (var item in messages.AsBsonArray)
+            {
+                if (item.IsString)
+                {
+                    msgList.AsyncNtfMsgList.Add(item.AsString);
+                }
+            }
         }
 
         return msgList;

@@ -55,7 +55,7 @@ public class WRpc
                 var t = parser.ParseFrom(data);
                 callback(Context.New(avatarId), t);
 
-                r.ErrMsg = "OK";
+                r.ErrMsg = "";
                 r.Content = OkContent;
             }
             catch (Exception ex)
@@ -81,7 +81,7 @@ public class WRpc
                 var t = parser.ParseFrom(data);
                 await callback(Context.New(avatarId), t);
 
-                r.ErrMsg = "OK";
+                r.ErrMsg = "";
                 r.Content = OkContent;
             }
             catch (Exception ex)
@@ -109,7 +109,7 @@ public class WRpc
                 var t = parser1.ParseFrom(data);
                 var back = callback(Context.New(avatarId), t);
 
-                r.ErrMsg = "OK";
+                r.ErrMsg = "";
                 r.Content = back.ToByteString();
             }
             catch (Exception ex)
@@ -137,7 +137,7 @@ public class WRpc
                 var t = parser1.ParseFrom(data);
                 var back = await callback(Context.New(avatarId), t);
 
-                r.ErrMsg = "OK";
+                r.ErrMsg = "";
                 r.Content = back.ToByteString();
             }
             catch (Exception ex)

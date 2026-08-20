@@ -23,10 +23,15 @@ public static class RankList
         var rankKey = string.Format(RedisHelp.RankListKey, rankName);
         var dataKey = string.Format(RedisHelp.RankListDataKey, rankName);
 
+        // SortedSetAdd returns false when the member already had exactly this score;
+        // that is a no-op success, not a failure. Note the score is overwritten
+        // unconditionally — callers that need "only if higher" must compare
+        // SortedSetScore first. The zset and hash writes are not atomic, so rank and
+        // data can briefly disagree if the second write fails.
         var updated = await Main.Redis.SortedSetAdd(rankKey, member, score);
         if (!updated && data is null)
         {
-            return false;
+            return true;
         }
 
         if (data is not null)
@@ -35,7 +40,7 @@ public static class RankList
             return stored;
         }
 
-        return updated;
+        return true;
     }
 
     public static async Task<RankItem<T>?> GetSelfRank<T>(string rankName, string member)

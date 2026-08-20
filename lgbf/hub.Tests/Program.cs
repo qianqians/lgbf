@@ -30,7 +30,8 @@ internal static class Program
 
         Run("Loop day timers fire at scheduled daytime and rearm next day", TestLoopDayTimers, failures);
         Run("Loop week timers fire at scheduled weekday and rearm next week", TestLoopWeekTimers, failures);
-        Run("Redis reconnect wait handle is scoped per helper instance", TestRedisWaitHandleIsolation, failures);
+        Run("One-shot day timers fire in their window and discard when missed", TestOneShotDayTimers, failures);
+        Run("Redis reconnect signal is scoped per helper instance", TestRedisWaitHandleIsolation, failures);
 
         if (failures.Count > 0)
         {
@@ -99,18 +100,43 @@ internal static class Program
         AssertEx.Equal(2, triggerCount, "loop week timer should rearm on the next week");
     }
 
+    private static void TestOneShotDayTimers()
+    {
+        var service = TimerService.CreateForTests();
+        var triggerCount = 0;
+
+        service.AddDayTime(8, 30, 0, _ => triggerCount++);
+
+        // Before the window: nothing fires.
+        service.PollDayTimeForTest(new DateTime(2026, 5, 6, 8, 29, 59));
+        AssertEx.Equal(0, triggerCount, "day timer should not fire early");
+
+        // Inside the window: fires exactly once.
+        service.PollDayTimeForTest(new DateTime(2026, 5, 6, 8, 30, 5));
+        AssertEx.Equal(1, triggerCount, "day timer should fire at its daytime slot");
+
+        // A new one-shot whose minute window is missed must be discarded, not fired
+        // late (and not carried to the next day).
+        service.AddDayTime(9, 0, 0, _ => triggerCount++);
+        service.PollDayTimeForTest(new DateTime(2026, 5, 6, 9, 1, 0));
+        AssertEx.Equal(1, triggerCount, "missed day timer should be discarded, not fired late");
+
+        service.PollDayTimeForTest(new DateTime(2026, 5, 7, 9, 0, 30));
+        AssertEx.Equal(1, triggerCount, "discarded day timer must not fire the next day");
+    }
+
     private static void TestRedisWaitHandleIsolation()
     {
         var helperType = typeof(RedisConnectionHelper);
-        var waitNotifyField = helperType.GetField("_waitNotify", BindingFlags.Instance | BindingFlags.NonPublic)
-            ?? throw new Exception("could not find _waitNotify field");
+        var signalField = helperType.GetField("_recoverSignal", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new Exception("could not find _recoverSignal field");
 
         var helper1 = new RedisConnectionHelper("127.0.0.1:6379", "redis-a", string.Empty);
         var helper2 = new RedisConnectionHelper("127.0.0.1:6379", "redis-b", string.Empty);
 
-        var wait1 = waitNotifyField.GetValue(helper1);
-        var wait2 = waitNotifyField.GetValue(helper2);
+        var signal1 = signalField.GetValue(helper1);
+        var signal2 = signalField.GetValue(helper2);
 
-        AssertEx.NotSame(wait1, wait2, "redis helpers should not share the same wait handle");
+        AssertEx.NotSame(signal1, signal2, "redis helpers should not share the same recover signal");
     }
 }

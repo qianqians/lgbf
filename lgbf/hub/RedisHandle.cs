@@ -4,6 +4,7 @@ using MongoDB.Bson.Serialization;
 using Newtonsoft.Json;
 using StackExchange.Redis;
 using System;
+using System.Collections.Concurrent;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,10 +14,23 @@ namespace hub;
 public class RedisHandle
 {
     private const int RecoverRetryDelayMs = 8;
+
+    // Upper bound for the per-operation recover/retry loops. Without it a permanently
+    // unreachable redis blocks the caller forever (and used to pin threads via Sleep).
+    private const int MaxRecoverRetries = 64;
+
+    // Upper bound for the Lock() wait-for-lock backoff; doubling past this is pointless
+    // and would eventually overflow the int delay.
+    private const int MaxLockWaitMs = 1024;
+
     private ConnectionMultiplexer? _connectionMultiplexer;
     private IDatabase? _database;
     private ISubscriber? _subscriber;
     private readonly RedisConnectionHelper _connHelper;
+
+    // Channels subscribed through this handle; needed to restore subscriptions after
+    // Recover() replaces the whole ConnectionMultiplexer.
+    private readonly ConcurrentDictionary<string, Action<string?, byte[]?>> _subscriptions = new();
 
     public RedisHandle(string connUrl, string pwd)
     {
@@ -30,102 +44,143 @@ public class RedisHandle
         {
             return;
         }
-        _connHelper.Recover(ref _connectionMultiplexer, ref _database, ref _subscriber, e);
+        _connHelper.Recover(ref _connectionMultiplexer, ref _database, ref _subscriber, e, ResubscribeAll);
     }
 
-    public Task<bool> Expire(string key, int timeout)
+    private void ResubscribeAll()
     {
-        while (true)
+        var subscriber = _subscriber;
+        if (subscriber == null)
+        {
+            return;
+        }
+
+        foreach (var kv in _subscriptions)
         {
             try
             {
-                if (_database == null)
-                {
-                    return Task.FromResult(false);
-                }
-                return _database.KeyExpireAsync(key, System.TimeSpan.FromMilliseconds(timeout));
+                SubscribeOnSubscriber(subscriber, kv.Key, kv.Value);
             }
-            catch (RedisTimeoutException e)
+            catch (Exception ex)
             {
-                Recover(e);
-                Thread.Sleep(RecoverRetryDelayMs);
+                Log.Err("redis resubscribe failed for channel {0}: {1}", kv.Key, ex);
             }
         }
     }
-    
-    private Task<bool> SetStrData(string key, string data, int timeout)
+
+    private static bool IsTransient(Exception e)
     {
-        while (true)
+        // Server errors (wrong password, ERR replies, ...) must not trigger reconnects.
+        return e is RedisTimeoutException or RedisConnectionException;
+    }
+
+    public async Task<bool> Expire(string key, int timeout)
+    {
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
                 if (_database == null)
                 {
-                    return Task.FromResult(false);
+                    return false;
                 }
-                
+                return await _database.KeyExpireAsync(key, System.TimeSpan.FromMilliseconds(timeout));
+            }
+            catch (RedisException e) when (IsTransient(e))
+            {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis Expire failed after {MaxRecoverRetries} retries", e);
+                }
+                Recover(e);
+                await Task.Delay(RecoverRetryDelayMs);
+            }
+        }
+    }
+
+    private async Task<bool> SetStrData(string key, string data, int timeout)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                if (_database == null)
+                {
+                    return false;
+                }
+
                 if (timeout != 0)
                 {
-                    return _database.StringSetAsync(key, data, System.TimeSpan.FromMilliseconds(timeout));
+                    return await _database.StringSetAsync(key, data, System.TimeSpan.FromMilliseconds(timeout));
                 }
-                else
-                {
-                    return _database.StringSetAsync(key, data);
-                }
+
+                return await _database.StringSetAsync(key, data);
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis SetStrData failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
-                Thread.Sleep(RecoverRetryDelayMs);
+                await Task.Delay(RecoverRetryDelayMs);
             }
         }
     }
 
-    public Task<bool> SetData(string key, byte[] data, int timeout = 0)
+    public async Task<bool> SetData(string key, byte[] data, int timeout = 0)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
                 if (_database == null)
                 {
-                    return Task.FromResult(false);
+                    return false;
                 }
 
                 RedisValue value = data;
                 if (timeout != 0)
                 {
-                    return _database.StringSetAsync(key, value, TimeSpan.FromMilliseconds(timeout));
+                    return await _database.StringSetAsync(key, value, TimeSpan.FromMilliseconds(timeout));
                 }
 
-                return _database.StringSetAsync(key, value);
+                return await _database.StringSetAsync(key, value);
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis SetData failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
-                Thread.Sleep(RecoverRetryDelayMs);
+                await Task.Delay(RecoverRetryDelayMs);
             }
         }
     }
 
-    public Task<bool> SetDataIfNotExists(string key, int data, int timeout = 0)
+    public async Task<bool> SetDataIfNotExists(string key, int data, int timeout = 0)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
                 if (_database == null)
                 {
-                    return Task.FromResult(false);
+                    return false;
                 }
 
                 var expiry = timeout > 0 ? TimeSpan.FromMilliseconds(timeout) : (TimeSpan?)null;
-                return _database.StringSetAsync(key, data, expiry, when: When.NotExists);
+                return await _database.StringSetAsync(key, data, expiry, when: When.NotExists);
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis SetDataIfNotExists failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
-                Thread.Sleep(RecoverRetryDelayMs);
+                await Task.Delay(RecoverRetryDelayMs);
             }
         }
     }
@@ -135,23 +190,27 @@ public class RedisHandle
         return SetStrData(key, JsonConvert.SerializeObject(data), timeout);
     }
 
-    private Task<RedisValue> GetStrData(string key)
+    private async Task<RedisValue> GetStrData(string key)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
                 if (_database == null)
                 {
-                    return Task.FromResult(default(RedisValue));
+                    return default(RedisValue);
                 }
 
-                return _database.StringGetAsync(key);
+                return await _database.StringGetAsync(key);
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis GetStrData failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
-                Thread.Sleep(RecoverRetryDelayMs);
+                await Task.Delay(RecoverRetryDelayMs);
             }
         }
     }
@@ -173,9 +232,9 @@ public class RedisHandle
         return JsonConvert.DeserializeObject<T>(Encoding.UTF8.GetString(data));
     }
 
-    public bool DelData(string key)
+    public async Task<bool> DelData(string key)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
@@ -183,26 +242,30 @@ public class RedisHandle
                 {
                     return false;
                 }
-                
-                return _database.KeyDelete(key);
+
+                return await _database.KeyDeleteAsync(key);
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis DelData failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
-                Thread.Sleep(RecoverRetryDelayMs);
+                await Task.Delay(RecoverRetryDelayMs);
             }
         }
     }
 
-    public Task<long>  Publish<T>(string channel, T data) where T : IMessage<T>, new()
+    public async Task<long> Publish<T>(string channel, T data) where T : IMessage<T>, new()
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
                 if (_subscriber == null)
                 {
-                    return Task.FromResult((long)0);
+                    return 0;
                 }
 
                 var ntf = new Request()
@@ -211,20 +274,24 @@ public class RedisHandle
                     ProtoName = typeof(T).FullName,
                     Content = data.ToByteString()
                 };
-                
-                return _subscriber.PublishAsync(RedisChannel.Literal(channel), ntf.ToByteArray());
+
+                return await _subscriber.PublishAsync(RedisChannel.Literal(channel), ntf.ToByteArray());
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis Publish failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
-                Thread.Sleep(RecoverRetryDelayMs);
+                await Task.Delay(RecoverRetryDelayMs);
             }
         }
     }
 
     public void Subscribe(string channel, Action<string?, byte[]?> handler)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
@@ -233,51 +300,70 @@ public class RedisHandle
                     return;
                 }
 
-                var t = _subscriber.Subscribe(RedisChannel.Literal(channel));
-                t?.OnMessage((msg) =>
-                {
-                    try
-                    {
-                        handler?.Invoke(msg.Channel, msg.Message);
-                    }
-                    catch(Exception e)
-                    {
-                        Recover(e);
-                    }
-                });
+                SubscribeOnSubscriber(_subscriber, channel, handler);
+                // Remember the subscription so Recover() can restore it on the fresh
+                // ConnectionMultiplexer. Re-subscribing the same channel replaces the
+                // previous handler.
+                _subscriptions[channel] = handler;
+                return;
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis Subscribe failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
                 Thread.Sleep(RecoverRetryDelayMs);
             }
         }
     }
 
-    public Task<long> PushList<T>(string key, T data)
+    private static void SubscribeOnSubscriber(ISubscriber subscriber, string channel, Action<string?, byte[]?> handler)
     {
-        while (true)
+        var t = subscriber.Subscribe(RedisChannel.Literal(channel));
+        t?.OnMessage((msg) =>
+        {
+            try
+            {
+                handler?.Invoke(msg.Channel, msg.Message);
+            }
+            catch (Exception e)
+            {
+                // A handler failure must not tear down the redis connection.
+                Log.Err("redis subscribe handler failed for channel {0}: {1}", channel, e);
+            }
+        });
+    }
+
+    public async Task<long> PushList<T>(string key, T data)
+    {
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
                 if (_database == null)
                 {
-                    return Task.FromResult((long)0);
+                    return 0;
                 }
-                
-                return _database.ListLeftPushAsync(key, JsonConvert.SerializeObject(data));
+
+                return await _database.ListLeftPushAsync(key, JsonConvert.SerializeObject(data));
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis PushList failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
-                Thread.Sleep(RecoverRetryDelayMs);
+                await Task.Delay(RecoverRetryDelayMs);
             }
         }
     }
 
     public async Task<T?> PopList<T>(string key)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
@@ -285,17 +371,23 @@ public class RedisHandle
                 {
                     return default(T);
                 }
-                
-                var data = await _database.ListLeftPopAsync(key);
+
+                // Pop from the right end: PushList uses ListLeftPush, so LPUSH + RPOP
+                // gives FIFO order and old dirty entries are not starved by new ones.
+                var data = await _database.ListRightPopAsync(key);
                 if (data.IsNull)
                 {
                     return default(T);
                 }
-                
+
                 return JsonConvert.DeserializeObject<T>(data.ToString());
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis PopList failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
                 await Task.Delay(RecoverRetryDelayMs);
             }
@@ -305,26 +397,31 @@ public class RedisHandle
     public async ValueTask Lock(string key, string token, uint timeout)
     {
         var waitTime = 8;
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
                 if (_database == null)
                 {
-                    return;
+                    // Silently returning here used to fake a successfully taken lock.
+                    throw new InvalidOperationException("redis Lock failed: database is not initialized");
                 }
-                
+
                 var ret = await _database.LockTakeAsync(key, token, System.TimeSpan.FromMilliseconds(timeout));
                 if (!ret)
                 {
                     await Task.Delay(waitTime);
-                    waitTime *= 2;
+                    waitTime = Math.Min(waitTime * 2, MaxLockWaitMs);
                     continue;
                 }
                 break;
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis Lock failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
                 await Task.Delay(RecoverRetryDelayMs);
             }
@@ -333,47 +430,57 @@ public class RedisHandle
 
     public async ValueTask<bool> TryLock(string key, string token, uint timeout)
     {
-        try
+        for (var attempt = 0; ; attempt++)
         {
-            if (_database == null)
+            try
             {
-                return false;
+                if (_database == null)
+                {
+                    return false;
+                }
+
+                return await _database.LockTakeAsync(key, token, System.TimeSpan.FromMilliseconds(timeout));
             }
-            
-            return await _database.LockTakeAsync(key, token, System.TimeSpan.FromMilliseconds(timeout));
+            catch (RedisException e) when (IsTransient(e))
+            {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis TryLock failed after {MaxRecoverRetries} retries", e);
+                }
+                Recover(e);
+                await Task.Delay(RecoverRetryDelayMs);
+            }
         }
-        catch (RedisTimeoutException e)
-        {
-            Recover(e);
-            await Task.Delay(RecoverRetryDelayMs);
-        }
-        
-        return false;
     }
 
     public async ValueTask<bool> LockExtend(string key, string token, uint timeout)
     {
-        try
+        for (var attempt = 0; ; attempt++)
         {
-            if (_database == null)
+            try
             {
-                return false;
+                if (_database == null)
+                {
+                    return false;
+                }
+
+                return await _database.LockExtendAsync(key, token, TimeSpan.FromMilliseconds(timeout));
             }
-
-            return await _database.LockExtendAsync(key, token, TimeSpan.FromMilliseconds(timeout));
+            catch (RedisException e) when (IsTransient(e))
+            {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis LockExtend failed after {MaxRecoverRetries} retries", e);
+                }
+                Recover(e);
+                await Task.Delay(RecoverRetryDelayMs);
+            }
         }
-        catch (RedisTimeoutException e)
-        {
-            Recover(e);
-            await Task.Delay(RecoverRetryDelayMs);
-        }
-
-        return false;
     }
 
     public async ValueTask UnLock(string key, string token)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
@@ -381,147 +488,175 @@ public class RedisHandle
                 {
                     return;
                 }
-                
+
                 await _database.LockReleaseAsync(key, token);
                 break;
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis UnLock failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
                 await Task.Delay(RecoverRetryDelayMs);
             }
         }
     }
 
-    public Task<bool> SortedSetAdd(string key, string member, double score)
+    public async Task<bool> SortedSetAdd(string key, string member, double score)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
                 if (_database == null)
                 {
-                    return Task.FromResult(false);
+                    return false;
                 }
 
-                return _database.SortedSetAddAsync(key, member, score);
+                return await _database.SortedSetAddAsync(key, member, score);
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis SortedSetAdd failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
-                Thread.Sleep(RecoverRetryDelayMs);
+                await Task.Delay(RecoverRetryDelayMs);
             }
         }
     }
 
-    public Task<double> SortedSetIncrement(string key, string member, double value)
+    public async Task<double> SortedSetIncrement(string key, string member, double value)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
                 if (_database == null)
                 {
-                    return Task.FromResult(0d);
+                    return 0d;
                 }
 
-                return _database.SortedSetIncrementAsync(key, member, value);
+                return await _database.SortedSetIncrementAsync(key, member, value);
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis SortedSetIncrement failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
-                Thread.Sleep(RecoverRetryDelayMs);
+                await Task.Delay(RecoverRetryDelayMs);
             }
         }
     }
 
-    public Task<long?> SortedSetRank(string key, string member, Order order = Order.Descending)
+    public async Task<long?> SortedSetRank(string key, string member, Order order = Order.Descending)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
                 if (_database == null)
                 {
-                    return Task.FromResult<long?>(null);
+                    return null;
                 }
 
-                return _database.SortedSetRankAsync(key, member, order);
+                return await _database.SortedSetRankAsync(key, member, order);
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis SortedSetRank failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
-                Thread.Sleep(RecoverRetryDelayMs);
+                await Task.Delay(RecoverRetryDelayMs);
             }
         }
     }
 
-    public Task<double?> SortedSetScore(string key, string member)
+    public async Task<double?> SortedSetScore(string key, string member)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
                 if (_database == null)
                 {
-                    return Task.FromResult<double?>(null);
+                    return null;
                 }
 
-                return _database.SortedSetScoreAsync(key, member);
+                return await _database.SortedSetScoreAsync(key, member);
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis SortedSetScore failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
-                Thread.Sleep(RecoverRetryDelayMs);
+                await Task.Delay(RecoverRetryDelayMs);
             }
         }
     }
 
-    public Task<SortedSetEntry[]> SortedSetRangeByRankWithScores(string key, long start, long stop, Order order = Order.Descending)
+    public async Task<SortedSetEntry[]> SortedSetRangeByRankWithScores(string key, long start, long stop, Order order = Order.Descending)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
                 if (_database == null)
                 {
-                    return Task.FromResult(Array.Empty<SortedSetEntry>());
+                    return Array.Empty<SortedSetEntry>();
                 }
 
-                return _database.SortedSetRangeByRankWithScoresAsync(key, start, stop, order);
+                return await _database.SortedSetRangeByRankWithScoresAsync(key, start, stop, order);
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis SortedSetRangeByRankWithScores failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
-                Thread.Sleep(RecoverRetryDelayMs);
+                await Task.Delay(RecoverRetryDelayMs);
             }
         }
     }
 
-    public Task<bool> HashSet(string key, string field, string value)
+    public async Task<bool> HashSet(string key, string field, string value)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
                 if (_database == null)
                 {
-                    return Task.FromResult(false);
+                    return false;
                 }
 
-                return _database.HashSetAsync(key, field, value);
+                return await _database.HashSetAsync(key, field, value);
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis HashSet failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
-                Thread.Sleep(RecoverRetryDelayMs);
+                await Task.Delay(RecoverRetryDelayMs);
             }
         }
     }
 
     public async Task<string?> HashGet(string key, string field)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
@@ -533,8 +668,12 @@ public class RedisHandle
                 var value = await _database.HashGetAsync(key, field);
                 return value.IsNull ? null : value.ToString();
             }
-            catch (RedisTimeoutException e)
+            catch (RedisException e) when (IsTransient(e))
             {
+                if (attempt >= MaxRecoverRetries)
+                {
+                    throw new TimeoutException($"redis HashGet failed after {MaxRecoverRetries} retries", e);
+                }
                 Recover(e);
                 await Task.Delay(RecoverRetryDelayMs);
             }

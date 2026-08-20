@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 namespace hub;
 
@@ -23,47 +23,72 @@ public partial class TimerService
 
     private void PollDayTimeHandleImpl(long tick)
     {
-        AddDayTimeHandleImpl();
+        PollDayTimeHandleImpl(tick, DateTime.Now, reschedule: true);
+    }
 
-        var t = DateTime.Now;
-        _dayTimeList.Clear();
-        foreach (var (key, item) in dayTimeHandles)
+    private void PollDayTimeHandleImpl(long tick, DateTime time, bool reschedule)
+    {
+        try
         {
-            if (key.Hour != t.Hour || key.Minute != t.Minute || key.Second > t.Second)
-            {
-                continue;
-            }
-            _dayTimeList.Add(key);
+            AddDayTimeHandleImpl();
 
-            foreach (var impl in item)
+            var t = time;
+            var nowSec = t.Hour * 3600 + t.Minute * 60 + t.Second;
+            _dayTimeList.Clear();
+            foreach (var (key, item) in dayTimeHandles)
             {
-                if (impl.IsDel)
+                var keySec = key.Hour * 3600 + key.Minute * 60 + key.Second;
+                if (keySec > nowSec)
                 {
+                    // Scheduled later today.
                     continue;
                 }
-
-                var handle = impl.Handle as Action<DateTime>;
-                if (handle == null)
+                if (key.Hour != t.Hour || key.Minute != t.Minute)
                 {
+                    // The minute window was missed (poll stall, process pause, ...).
+                    // One-shot timers are discarded instead of silently firing on the
+                    // next day.
+                    Log.Warn("day timer missed its window and is discarded: {0}:{1}:{2}", key.Hour, key.Minute, key.Second);
+                    _dayTimeList.Add(key);
                     continue;
                 }
-                try
+                _dayTimeList.Add(key);
+
+                foreach (var impl in item)
                 {
-                    handle(t);
-                }
-                catch (Exception e)
-                {
-                    Log.Err("System.Exception{0}", e);
+                    if (impl.IsDel)
+                    {
+                        continue;
+                    }
+
+                    var handle = impl.Handle as Action<DateTime>;
+                    if (handle == null)
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        handle(t);
+                    }
+                    catch (Exception e)
+                    {
+                        Log.Err("System.Exception{0}", e);
+                    }
                 }
             }
-        }
 
-        foreach (var item in _dayTimeList)
+            foreach (var item in _dayTimeList)
+            {
+                dayTimeHandles.Remove(item);
+            }
+        }
+        finally
         {
-            dayTimeHandles.Remove(item);
+            if (reschedule)
+            {
+                AddTickTime(888, PollDayTimeHandleImpl);
+            }
         }
-
-        AddTickTime(888, PollDayTimeHandleImpl);
     }
 
     private void AddWeekDayTimeHandleImpl()
@@ -85,47 +110,64 @@ public partial class TimerService
 
     private void PollTimeHandleImpl(long tick)
     {
-        AddWeekDayTimeHandleImpl();
+        PollTimeHandleImpl(tick, DateTime.Now, reschedule: true);
+    }
 
-        _weekDayTimeList.Clear();
-        var t = DateTime.Now;
-        foreach (var (key, item) in weekDayTimeHandles)
+    private void PollTimeHandleImpl(long tick, DateTime time, bool reschedule)
+    {
+        try
         {
-            if (key.Day != t.DayOfWeek || key.Hour != t.Hour || key.Minute != t.Minute || key.Second > t.Second)
-            {
-                continue;
-            }
-            _weekDayTimeList.Add(key);
+            AddWeekDayTimeHandleImpl();
 
-            foreach (var impl in item)
+            // Week timers carry no week number, so a key that already passed this week
+            // means "next week" — they intentionally keep weekly semantics and are
+            // never discarded for a missed window (a missed window and "next week" are
+            // indistinguishable here).
+            _weekDayTimeList.Clear();
+            var t = time;
+            foreach (var (key, item) in weekDayTimeHandles)
             {
-                if (impl.IsDel)
+                if (key.Day != t.DayOfWeek || key.Hour != t.Hour || key.Minute != t.Minute || key.Second > t.Second)
                 {
                     continue;
                 }
+                _weekDayTimeList.Add(key);
 
-                var handle = impl.Handle as Action<DateTime>;
-                if (handle == null)
+                foreach (var impl in item)
                 {
-                    continue;
-                }
-                try
-                {
-                    handle(t);
-                }
-                catch (Exception e)
-                {
-                    Log.Err("System.Exception{0}", e);
+                    if (impl.IsDel)
+                    {
+                        continue;
+                    }
+
+                    var handle = impl.Handle as Action<DateTime>;
+                    if (handle == null)
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        handle(t);
+                    }
+                    catch (Exception e)
+                    {
+                        Log.Err("System.Exception{0}", e);
+                    }
                 }
             }
-        }
 
-        foreach (var item in _weekDayTimeList)
+            foreach (var item in _weekDayTimeList)
+            {
+                weekDayTimeHandles.Remove(item);
+            }
+        }
+        finally
         {
-            weekDayTimeHandles.Remove(item);
+            if (reschedule)
+            {
+                AddTickTime(888, PollTimeHandleImpl);
+            }
         }
-
-        AddTickTime(888, PollTimeHandleImpl);
     }
 
     private void AddMonthDayTimeHandleImpl()
@@ -147,47 +189,64 @@ public partial class TimerService
 
     private void PollMonthTimeHandleImpl(long tick)
     {
-        AddMonthDayTimeHandleImpl();
+        PollMonthTimeHandleImpl(tick, DateTime.Now, reschedule: true);
+    }
 
-        _monthDayTimeList.Clear();
-        var t = DateTime.Now;
-        foreach (var (key, item) in monthDayTimeHandles)
+    private void PollMonthTimeHandleImpl(long tick, DateTime time, bool reschedule)
+    {
+        try
         {
-            if (key.Month != t.Month || key.Day != t.Day || key.Hour != t.Hour || key.Minute != t.Minute || key.Second > t.Second)
-            {
-                continue;
-            }
-            _monthDayTimeList.Add(key);
+            AddMonthDayTimeHandleImpl();
 
-            foreach (var impl in item)
+            // Month timers carry no year, so a key that already passed this year means
+            // "next year" — they intentionally keep yearly semantics and are never
+            // discarded for a missed window (a missed window and "next year" are
+            // indistinguishable here).
+            _monthDayTimeList.Clear();
+            var t = time;
+            foreach (var (key, item) in monthDayTimeHandles)
             {
-                if (impl.IsDel)
+                if (key.Month != t.Month || key.Day != t.Day || key.Hour != t.Hour || key.Minute != t.Minute || key.Second > t.Second)
                 {
                     continue;
                 }
+                _monthDayTimeList.Add(key);
 
-                var handle = impl.Handle as Action<DateTime>;
-                if (handle == null)
+                foreach (var impl in item)
                 {
-                    continue;
-                }
-                try
-                {
-                    handle(t);
-                }
-                catch (Exception e)
-                {
-                    Log.Err("System.Exception{0}", e);
+                    if (impl.IsDel)
+                    {
+                        continue;
+                    }
+
+                    var handle = impl.Handle as Action<DateTime>;
+                    if (handle == null)
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        handle(t);
+                    }
+                    catch (Exception e)
+                    {
+                        Log.Err("System.Exception{0}", e);
+                    }
                 }
             }
-        }
 
-        foreach (var item in _monthDayTimeList)
+            foreach (var item in _monthDayTimeList)
+            {
+                monthDayTimeHandles.Remove(item);
+            }
+        }
+        finally
         {
-            monthDayTimeHandles.Remove(item);
+            if (reschedule)
+            {
+                AddTickTime(888, PollMonthTimeHandleImpl);
+            }
         }
-
-        AddTickTime(888, PollMonthTimeHandleImpl);
     }
 
     public object AddDayTime(int hour, int minute, int second, Action<DateTime> handle)
@@ -259,5 +318,10 @@ public partial class TimerService
         }
 
         return impl;
+    }
+
+    internal void PollDayTimeForTest(DateTime time)
+    {
+        PollDayTimeHandleImpl(0, time, reschedule: false);
     }
 }

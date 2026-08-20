@@ -6,6 +6,10 @@ public class EntityMgr
     private const uint LockTimeoutMs = 10_000;
     private const int LockRenewIntervalMs = 3_000;
 
+    // Overall budget for acquiring the lock set; without it a contended lock could
+    // spin the caller forever.
+    private const int AcquireTimeoutMs = 10_000;
+
     private sealed record LockToken(string Key, string Token);
 
     private static async Task UnlockFunc(RedisHandle redis, List<LockToken> lockTokens)
@@ -52,34 +56,56 @@ public class EntityMgr
 
         var self = new Entity(ctx);
         var retryDelay = RetryDelayMs;
+        var acquireDeadline = Environment.TickCount64 + AcquireTimeoutMs;
 
-        ReTry:
-        var lockTokens = new List<LockToken>(lockEntities.Count);
+        List<LockToken> lockTokens;
+        while (true)
+        {
+            lockTokens = new List<LockToken>(lockEntities.Count);
+            try
+            {
+                // SortedSet gives a stable global acquisition order, avoiding deadlock
+                // between concurrent multi-entity calls.
+                foreach (var entityId in lockEntities)
+                {
+                    var token = Guid.NewGuid().ToString();
+                    var lockKey = string.Format(RedisHelp.EntityLockKey, entityId);
+                    var lockSuccess = await redis.TryLock(lockKey, token, LockTimeoutMs);
+                    if (lockSuccess)
+                    {
+                        lockTokens.Add(new LockToken(lockKey, token));
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+            }
+            catch
+            {
+                // Release any partially acquired locks before propagating.
+                await UnlockFunc(redis, lockTokens);
+                throw;
+            }
+
+            if (lockTokens.Count == lockEntities.Count)
+            {
+                break;
+            }
+
+            await UnlockFunc(redis, lockTokens);
+
+            if (Environment.TickCount64 >= acquireDeadline)
+            {
+                throw new TimeoutException($"failed to acquire entity locks within {AcquireTimeoutMs}ms");
+            }
+
+            await Task.Delay(retryDelay);
+            retryDelay = Math.Min(retryDelay * 2, 256);
+        }
+
         try
         {
-            foreach (var entityId in lockEntities)
-            {
-                var token = Guid.NewGuid().ToString();
-                var lockKey = string.Format(RedisHelp.EntityLockKey, entityId);
-                var lockSuccess = await redis.TryLock(lockKey, token, LockTimeoutMs);
-                if (lockSuccess)
-                {
-                    lockTokens.Add(new LockToken(lockKey, token));
-                }
-                else
-                {
-                    break;
-                }
-            }
-
-            if (lockTokens.Count != lockEntities.Count)
-            {
-                await UnlockFunc(redis, lockTokens);
-                await Task.Delay(retryDelay);
-                retryDelay = Math.Min(retryDelay * 2, 256);
-                goto ReTry;
-            }
-
             var entityMap = new Dictionary<string, Entity>(entityIdes.Length);
             foreach (var entityId in entityIdes)
             {
@@ -112,10 +138,15 @@ public class EntityMgr
                 {
                     await renewTask;
                 }
-                catch (OperationCanceledException ex)
+                catch (OperationCanceledException)
                 {
-                    Log.Err("OperationCanceledException {0}", ex);
-                    throw;
+                    // Expected: we canceled the renew loop ourselves. Swallow it so a
+                    // pending callback exception is not masked.
+                }
+                catch (Exception ex)
+                {
+                    // A renew failure must not mask the callback's original exception.
+                    Log.Err("lock renew loop ended with error: {0}", ex);
                 }
             }
         }

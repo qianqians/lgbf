@@ -12,9 +12,9 @@ public class Subscribe(RedisHandle handle)
         _redis.Subscribe(channel, (_, data) =>
         {
             var req = Request.Parser.ParseFrom(data, 0, data!.Length);
-            if (!_callbackSub.TryGetValue(req.ProtoName, out var callback))
+            if (_callbackSub.TryGetValue(req.ProtoName, out var callback))
             {
-                callback?.Invoke(req.Content);
+                callback.Invoke(req.Content);
             }
         });
     }

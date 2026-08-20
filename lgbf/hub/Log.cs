@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System;
 
 namespace hub;
@@ -62,10 +62,31 @@ public class Log
         var startTime = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         var time = startTime.AddMilliseconds(tmptime);
 
+        // Format outside the file write and never let a bad format string (messages
+        // containing literal braces are common in exception text) throw out of the
+        // logger into business code.
+        string message;
+        if (agrvs is { Length: > 0 })
+        {
+            try
+            {
+                message = string.Format(log, agrvs);
+            }
+            catch (FormatException)
+            {
+                message = log;
+            }
+        }
+        else
+        {
+            message = log;
+        }
+
         lock (SyncRoot)
         {
-            var realLogFile = $"{logPath}/{logFile}";
+            try
             {
+                var realLogFile = $"{logPath}/{logFile}";
                 if (!System.IO.File.Exists(realLogFile))
                 {
                     var tmp = System.IO.File.Create(realLogFile);
@@ -86,17 +107,31 @@ public class Log
                 if (finfo.Length > 1024 * 1024 * 32)
                 {
                     fs.Close();
-                    var tmpfile = $"{realLogFile}.{time:yyyy_MM_dd_h_m_s}";
+                    // The rotation counter keeps names unique even when two rotations
+                    // land in the same second (MoveTo onto an existing file throws).
+                    var tmpfile = $"{realLogFile}.{time:yyyy_MM_dd_H_m_s}_{_rotateSeq++}";
                     finfo.MoveTo(tmpfile);
-                    var tmp = System.IO.File.Create(realLogFile);
-                    tmp.Close();
+                    var tmp2 = System.IO.File.Create(realLogFile);
+                    tmp2.Close();
                     fs = new (realLogFile, true)
                     {
                         AutoFlush = true
                     };
                 }
+                fs.WriteLine($"[{time}] [{level}] [{sf.GetMethod()?.DeclaringType?.FullName}] [{sf.GetMethod()?.Name}]:{message}");
             }
-            fs.WriteLine($"[{time}] [{level}] [{sf.GetMethod()?.DeclaringType?.FullName}] [{sf.GetMethod()?.Name}]:{log}", agrvs);
+            catch (Exception ex)
+            {
+                // Logging must never take the process down.
+                try
+                {
+                    Console.Error.WriteLine("Log output failed: {0}", ex);
+                }
+                catch
+                {
+                    // ignored
+                }
+            }
         }
     }
 
@@ -106,6 +141,7 @@ public class Log
     }
 
     private static StreamWriter? fs = null;
+    private static int _rotateSeq = 0;
     public static EnLogMode logMode = EnLogMode.Debug;
     public static string logPath = Environment.CurrentDirectory;
     public static string logFile = "log.txt";
